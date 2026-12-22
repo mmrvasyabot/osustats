@@ -4,10 +4,12 @@ import logging
 import os
 import sqlite3
 import time
+from io import BytesIO
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 import requests
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -20,7 +22,7 @@ from telegram.ext import (
 )
 
 # ============================================================
-#  2OSU — Telegram bot for osu!standard
+#  Osu Stats — Telegram bot for osu!standard
 # ============================================================
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
@@ -36,7 +38,7 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
-log = logging.getLogger("2osu")
+log = logging.getLogger("osu_stats")
 
 _http = requests.Session()
 _access_token: Optional[str] = None
@@ -221,6 +223,98 @@ def mode_stats(user: dict) -> dict:
     return user.get("statistics") or {}
 
 
+def load_font(size: int, bold: bool = False):
+    candidates = (
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"]
+    )
+    for font_path in candidates:
+        try:
+            return ImageFont.truetype(font_path, size)
+        except OSError:
+            pass
+    return ImageFont.load_default()
+
+
+def create_profile_card(user: dict) -> BytesIO:
+    """Create a PNG profile card for an osu!standard player."""
+    width, height = 1200, 680
+    image = Image.new("RGB", (width, height), (13, 16, 29))
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((650, -260, 1370, 460), fill=(235, 65, 145, 75))
+    gd.ellipse((-260, 380, 520, 1160), fill=(80, 90, 230, 65))
+    glow = glow.filter(ImageFilter.GaussianBlur(95))
+    image = Image.alpha_composite(image.convert("RGBA"), glow)
+    draw = ImageDraw.Draw(image)
+
+    draw.rounded_rectangle(
+        (38, 38, 1162, 642), radius=42,
+        fill=(23, 27, 45, 245), outline=(74, 78, 112, 255), width=2
+    )
+    draw.rounded_rectangle((70, 70, 1130, 82), radius=6, fill=(239, 74, 150, 255))
+
+    stats = mode_stats(user)
+    username = str(user.get("username") or "Unknown")
+    country = (user.get("country") or {}).get("code", "")
+    avatar = Image.new("RGB", (220, 220), (55, 60, 85))
+    avatar_url = user.get("avatar_url")
+    if avatar_url:
+        try:
+            response = _http.get(avatar_url, timeout=HTTP_TIMEOUT)
+            response.raise_for_status()
+            avatar = Image.open(BytesIO(response.content)).convert("RGB")
+            avatar = avatar.resize((220, 220), Image.Resampling.LANCZOS)
+        except Exception:
+            log.warning("Could not load osu! avatar for %s", username)
+
+    mask = Image.new("L", (220, 220), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 219, 219), fill=255)
+    image.paste(avatar, (82, 132), mask)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((78, 128, 306, 356), outline=(239, 74, 150, 255), width=5)
+
+    title_font = load_font(48, True)
+    subtitle_font = load_font(25)
+    label_font = load_font(21)
+    value_font = load_font(37, True)
+    small_font = load_font(19)
+
+    draw.text((350, 142), username[:24], font=title_font, fill=(255, 255, 255))
+    draw.text((354, 205), f"OSU!STANDARD  •  {country or 'PLAYER'}",
+              font=subtitle_font, fill=(190, 195, 220))
+    draw.text((354, 258), "PLAYER PROFILE", font=small_font, fill=(239, 110, 170))
+
+    items = [
+        ("PERFORMANCE", f"{number(stats.get('pp'), 2)} PP"),
+        ("GLOBAL RANK", f"#{number(stats.get('global_rank'))}"),
+        ("ACCURACY", accuracy(stats.get("hit_accuracy"))),
+        ("PLAY COUNT", number(stats.get("play_count"))),
+    ]
+    positions = [(82, 408), (622, 408), (82, 520), (622, 520)]
+    for (label, value), (x, y) in zip(items, positions):
+        draw.rounded_rectangle(
+            (x, y, x + 496, y + 88), radius=18,
+            fill=(34, 39, 62, 255), outline=(61, 67, 96, 255), width=2
+        )
+        draw.text((x + 22, y + 12), label, font=label_font, fill=(157, 165, 195))
+        draw.text((x + 22, y + 39), value, font=value_font, fill=(255, 255, 255))
+
+    draw.text((84, 610), "OSU STATS  •  osu!standard", font=small_font,
+              fill=(125, 133, 165))
+    draw.text((925, 610), f"ID: {user.get('id', '—')}", font=small_font,
+              fill=(125, 133, 165))
+
+    output = BytesIO()
+    image.convert("RGB").save(output, format="PNG", optimize=True)
+    output.seek(0)
+    output.name = "osu_stats_profile.png"
+    return output
+
+
 def profile_text(user: dict) -> str:
     stats = mode_stats(user)
     country = (user.get("country") or {}).get("code", "")
@@ -333,7 +427,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if linked else "🔗 Аккаунт ещё не привязан. Напиши /link username"
     )
     await update.message.reply_text(
-        "🎵 <b>Добро пожаловать в 2OSU!</b>\n"
+        "🎵 <b>Добро пожаловать в Osu Stats!</b>\n"
         "Статистика osu!standard — прямо в Telegram.\n\n"
         f"{status}\n\nВыбирай раздел:",
         parse_mode=ParseMode.HTML,
@@ -426,7 +520,7 @@ async def show_home(query) -> None:
     linked = get_linked_user(query.from_user.id)
     status = f"Аккаунт: <b>{esc(linked['osu_username'])}</b>" if linked else "Аккаунт не привязан — /link username"
     await query.edit_message_text(
-        f"🎵 <b>2OSU</b>\n{status}\n\nВыбирай раздел:",
+        f"🎵 <b>Osu Stats</b>\n{status}\n\nВыбирай раздел:",
         parse_mode=ParseMode.HTML,
         reply_markup=main_keyboard(),
     )
@@ -485,11 +579,29 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if not user:
                 await query.edit_message_text("Не удалось загрузить профиль.", reply_markup=back_keyboard())
                 return
-            body = profile_text(user) if action == "profile" else stats_text(user)
-            await query.edit_message_text(
-                body, parse_mode=ParseMode.HTML, reply_markup=back_keyboard(),
-                disable_web_page_preview=True,
-            )
+            if action == "profile":
+                card = await asyncio.to_thread(create_profile_card, user)
+                caption = (
+                    f"👤 <b>{esc(user.get('username'))}</b>\n"
+                    f"🏆 {number(mode_stats(user).get('pp'), 2)} PP · "
+                    f"🎯 {accuracy(mode_stats(user).get('hit_accuracy'))}\n"
+                    f"🌐 Ранг #{number(mode_stats(user).get('global_rank'))}"
+                )
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+                await query.message.chat.send_photo(
+                    photo=card,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=back_keyboard(),
+                )
+            else:
+                await query.edit_message_text(
+                    stats_text(user), parse_mode=ParseMode.HTML,
+                    reply_markup=back_keyboard(),
+                )
 
         elif action == "best":
             scores = await asyncio.to_thread(get_best_scores, user_id, 5)
@@ -575,7 +687,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
     app.add_error_handler(on_error)
 
-    log.info("2OSU is starting...")
+    log.info("Osu Stats is starting...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
