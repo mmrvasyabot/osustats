@@ -1,650 +1,694 @@
 import asyncio
+import html
 import logging
 import os
-from typing import Any
+import sqlite3
+import time
+from io import BytesIO
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
 
 import requests
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    MessageHandler,
+    filters,
 )
 
-# =========================
-# НАСТРОЙКИ
-# =========================
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("TOKEN")
-ACCOUNT_ID = os.getenv("ACCOUNT_ID", "1315664861")
-MANUAL_MMR = int(os.getenv("MANUAL_MMR", "0"))
-API = "https://api.opendota.com/api"
-TIMEOUT = 15
+# ============================================================
+#  Osu Stats — Telegram bot for osu!standard
+# ============================================================
+
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+OSU_CLIENT_ID = os.getenv("OSU_CLIENT_ID", "").strip()
+OSU_CLIENT_SECRET = os.getenv("OSU_CLIENT_SECRET", "").strip()
+DB_PATH = os.getenv("DB_PATH", "osustats.db")
+
+API_BASE = "https://osu.ppy.sh/api/v2"
+TOKEN_URL = "https://osu.ppy.sh/oauth/token"
+HTTP_TIMEOUT = 15
 
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
     level=logging.INFO,
 )
-logger = logging.getLogger(__name__)
+log = logging.getLogger("osu_stats")
+
+_http = requests.Session()
+_access_token: Optional[str] = None
+_token_expires_at = 0.0
 
 
-# =========================
-# КЛАВИАТУРЫ
-# =========================
-def main_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👑 КАРТОЧКА ИГРОКА", callback_data="card")],
-        [
-            InlineKeyboardButton("🎯 МОЙ MMR", callback_data="mmr"),
-            InlineKeyboardButton("👤 ПРОФИЛЬ", callback_data="profile"),
-        ],
-        [
-            InlineKeyboardButton("📊 СТАТИСТИКА", callback_data="stats"),
-            InlineKeyboardButton("⚔️ ПОСЛЕДНИЙ МАТЧ", callback_data="last"),
-        ],
-        [InlineKeyboardButton("🎮 ПОСЛЕДНИЕ 10 МАТЧЕЙ", callback_data="matches")],
-        [InlineKeyboardButton("🏅 МОИ ГЕРОИ", callback_data="heroes")],
-    ])
+# --------------------------- DATABASE ------------------------
+
+def db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
 
 
-def back_keyboard():
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⌂ ГЛАВНОЕ МЕНЮ", callback_data="menu")]
-    ])
+def init_db() -> None:
+    with db_connect() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                telegram_id INTEGER PRIMARY KEY,
+                osu_user_id INTEGER,
+                osu_username TEXT,
+                linked_at TEXT
+            )
+            """
+        )
+        conn.commit()
 
 
-# =========================
-# OPENDOTA API
-# =========================
-def api_get(path: str) -> Any:
-    try:
-        response = requests.get(f"{API}{path}", timeout=TIMEOUT)
-        response.raise_for_status()
-        return response.json()
-    except (requests.RequestException, ValueError):
-        logger.exception("OpenDota request failed: %s", path)
+def get_linked_user(telegram_id: int) -> Optional[dict]:
+    with db_connect() as conn:
+        row = conn.execute(
+            "SELECT * FROM users WHERE telegram_id = ?", (telegram_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def save_link(telegram_id: int, osu_user: dict) -> None:
+    with db_connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO users (telegram_id, osu_user_id, osu_username, linked_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(telegram_id) DO UPDATE SET
+                osu_user_id = excluded.osu_user_id,
+                osu_username = excluded.osu_username,
+                linked_at = excluded.linked_at
+            """,
+            (
+                telegram_id,
+                int(osu_user["id"]),
+                osu_user["username"],
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        conn.commit()
+
+
+def remove_link(telegram_id: int) -> None:
+    with db_connect() as conn:
+        conn.execute("DELETE FROM users WHERE telegram_id = ?", (telegram_id,))
+        conn.commit()
+
+
+# ---------------------------- OSU API ------------------------
+
+def get_access_token() -> str:
+    global _access_token, _token_expires_at
+
+    if _access_token and time.time() < _token_expires_at - 60:
+        return _access_token
+
+    if not OSU_CLIENT_ID or not OSU_CLIENT_SECRET:
+        raise RuntimeError(
+            "Не заданы OSU_CLIENT_ID и OSU_CLIENT_SECRET в переменных Railway."
+        )
+
+    response = _http.post(
+        TOKEN_URL,
+        json={
+            "client_id": int(OSU_CLIENT_ID),
+            "client_secret": OSU_CLIENT_SECRET,
+            "grant_type": "client_credentials",
+            "scope": "public",
+        },
+        timeout=HTTP_TIMEOUT,
+    )
+    if response.status_code != 200:
+        raise RuntimeError(
+            f"osu! не выдал API-токен ({response.status_code}): {response.text[:250]}"
+        )
+
+    data = response.json()
+    _access_token = data["access_token"]
+    _token_expires_at = time.time() + int(data.get("expires_in", 3600))
+    return _access_token
+
+
+def osu_api(path: str, params: Optional[dict] = None) -> Any:
+    token = get_access_token()
+    response = _http.get(
+        f"{API_BASE}{path}",
+        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        params=params,
+        timeout=HTTP_TIMEOUT,
+    )
+
+    if response.status_code == 404:
         return None
+    if response.status_code == 401:
+        global _access_token, _token_expires_at
+        _access_token = None
+        _token_expires_at = 0
+        token = get_access_token()
+        response = _http.get(
+            f"{API_BASE}{path}",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+            params=params,
+            timeout=HTTP_TIMEOUT,
+        )
+
+    if response.status_code == 429:
+        raise RuntimeError("osu! API временно ограничил запросы. Попробуй через минуту.")
+    if response.status_code >= 400:
+        raise RuntimeError(
+            f"osu! API вернул ошибку {response.status_code}: {response.text[:200]}"
+        )
+    return response.json()
 
 
-def get_player():
-    data = api_get(f"/players/{ACCOUNT_ID}")
-    return data if isinstance(data, dict) else None
+def find_osu_user(username: str) -> Optional[dict]:
+    safe_name = requests.utils.quote(username.strip(), safe="")
+    return osu_api(f"/users/{safe_name}/osu")
 
 
-def get_hero_names():
-    data = api_get("/heroes")
-    if not isinstance(data, list):
-        return {}
+def get_user_by_id(user_id: int) -> Optional[dict]:
+    return osu_api(f"/users/{user_id}/osu")
 
+
+def get_best_scores(user_id: int, limit: int = 5) -> list:
+    return osu_api(
+        f"/users/{user_id}/scores/best",
+        {"mode": "osu", "limit": limit},
+    ) or []
+
+
+def get_recent_scores(user_id: int, limit: int = 10) -> list:
+    return osu_api(
+        f"/users/{user_id}/scores/recent",
+        {"mode": "osu", "limit": limit, "include_fails": 0},
+    ) or []
+
+
+# --------------------------- FORMATTING ----------------------
+
+def esc(value: Any) -> str:
+    return html.escape(str(value if value is not None else "—"))
+
+
+def number(value: Any, decimals: int = 0) -> str:
+    try:
+        return f"{float(value):,.{decimals}f}".replace(",", " ")
+    except (TypeError, ValueError):
+        return "—"
+
+
+def accuracy(value: Any) -> str:
+    try:
+        return f"{float(value):.2f}%"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def rank_emoji(rank: str) -> str:
     return {
-        item["id"]: item["localized_name"]
-        for item in data
-        if isinstance(item, dict)
-        and "id" in item
-        and "localized_name" in item
-    }
+        "XH": "🥇", "X": "🥇", "SH": "🥈", "S": "🥈",
+        "A": "🅰️", "B": "🅱️", "C": "🅲", "D": "🅳",
+    }.get(str(rank or "").upper(), "🎵")
 
 
-def get_rank_text(rank_tier):
-    if not rank_tier:
-        return "Неизвестно"
-
-    medals = {
-        1: "Рекрут",
-        2: "Страж",
-        3: "Рыцарь",
-        4: "Герой",
-        5: "Легенда",
-        6: "Властелин",
-        7: "Божество",
-        8: "Титан",
-    }
-
-    medal = medals.get(rank_tier // 10, "Неизвестно")
-    stars = rank_tier % 10
-    return f"{medal} {stars}★"
+def mode_stats(user: dict) -> dict:
+    return user.get("statistics") or {}
 
 
-def get_match_result(match):
-    radiant_win = match.get("radiant_win")
-    player_slot = match.get("player_slot")
-
-    if radiant_win is None or player_slot is None:
-        return None
-
-    player_is_radiant = player_slot < 128
-    return player_is_radiant == radiant_win
-
-
-def get_match_text(match, hero_names):
-    hero = hero_names.get(match.get("hero_id"), "Неизвестный герой")
-    duration = int(match.get("duration") or 0)
-    minutes, seconds = divmod(duration, 60)
-
-    won = get_match_result(match)
-
-    if won is True:
-        result = "🟢 ПОБЕДА"
-    elif won is False:
-        result = "🔴 ПОРАЖЕНИЕ"
-    else:
-        result = "⚪ РЕЗУЛЬТАТ НЕИЗВЕСТЕН"
-
-    return (
-        f"{result}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🦸 Герой: {hero}\n"
-        f"⚔️ K/D/A: {match.get('kills', 0)}/"
-        f"{match.get('deaths', 0)}/"
-        f"{match.get('assists', 0)}\n"
-        f"⏱ Длительность: {minutes}:{seconds:02d}\n"
-        f"🆔 Match ID: {match.get('match_id', '—')}"
+def load_font(size: int, bold: bool = False):
+    candidates = (
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+         "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"]
+        if bold else
+        ["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+         "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"]
     )
-
-
-# =========================
-# КАРТОЧКА ИГРОКА
-# =========================
-def get_card_text():
-    player = get_player()
-    wl = api_get(f"/players/{ACCOUNT_ID}/wl")
-    heroes = api_get(f"/players/{ACCOUNT_ID}/heroes")
-    hero_names = get_hero_names()
-
-    if not player:
-        return (
-            "👑 КАРТОЧКА ИГРОКА\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось загрузить профиль OpenDota."
-        )
-
-    profile_data = player.get("profile") or {}
-    name = profile_data.get("personaname", "Неизвестный игрок")
-    rank = get_rank_text(player.get("rank_tier"))
-
-    wins = 0
-    losses = 0
-
-    if isinstance(wl, dict):
-        wins = int(wl.get("win", 0) or 0)
-        losses = int(wl.get("lose", 0) or 0)
-
-    total = wins + losses
-    winrate = wins / total * 100 if total else 0
-
-    text = (
-        "👑 КАРТОЧКА ИГРОКА\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🧑 {name}\n"
-        f"🎯 MMR: {MANUAL_MMR if MANUAL_MMR else 'Не указан'}\n"
-        f"🏅 Медаль: {rank}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📊 ОБЩАЯ СТАТИСТИКА\n"
-        f"🟢 Победы: {wins}\n"
-        f"🔴 Поражения: {losses}\n"
-        f"🎮 Всего матчей: {total}\n"
-        f"📈 Винрейт: {winrate:.1f}%\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "🏅 ЛЮБИМЫЕ ГЕРОИ\n"
-    )
-
-    if isinstance(heroes, list) and heroes:
-        heroes.sort(
-            key=lambda item: int(item.get("games", 0) or 0),
-            reverse=True,
-        )
-
-        for index, hero in enumerate(heroes[:3], 1):
-            hero_name = hero_names.get(
-                hero.get("hero_id"),
-                "Неизвестный герой",
-            )
-            games = int(hero.get("games", 0) or 0)
-            hero_wins = int(hero.get("win", 0) or 0)
-            hero_winrate = hero_wins / games * 100 if games else 0
-
-            text += (
-                f"{index}. {hero_name}\n"
-                f"   🎮 Игр: {games}\n"
-                f"   📈 Винрейт: {hero_winrate:.1f}%\n"
-            )
-    else:
-        text += "Нет данных о героях.\n"
-
-    text += (
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🆔 Steam ID: {ACCOUNT_ID}\n"
-        f"🔗 https://www.opendota.com/players/{ACCOUNT_ID}"
-    )
-
-    return text
-
-
-# =========================
-# РЕЙТИНГ
-# =========================
-def get_mmr_text():
-    player = get_player()
-
-    if not player:
-        return (
-            "🎯 ТВОЙ РЕЙТИНГ\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            f"🏆 MMR: {MANUAL_MMR if MANUAL_MMR else 'Не указан'}\n\n"
-            "Не удалось получить данные OpenDota."
-        )
-
-    rank = get_rank_text(player.get("rank_tier"))
-    estimate = player.get("computed_mmr")
-
-    text = (
-        "🎯 ТВОЙ РЕЙТИНГ\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🏆 ТВОЙ MMR: {MANUAL_MMR if MANUAL_MMR else 'Не указан'}\n"
-        f"🏅 МЕДАЛЬ: {rank}\n"
-    )
-
-    if estimate is not None:
-        text += f"📊 Оценка OpenDota: {round(estimate)}\n"
-
-    text += (
-        "━━━━━━━━━━━━━━━━━━\n"
-        "Точный рейтинг профиля OpenDota не показывает.\n"
-        "Твой MMR указан вручную."
-    )
-
-    return text
-
-
-# =========================
-# ПРОФИЛЬ
-# =========================
-def get_profile_text():
-    player = get_player()
-
-    if not player:
-        return (
-            "👤 ПРОФИЛЬ\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось загрузить профиль OpenDota."
-        )
-
-    profile_data = player.get("profile") or {}
-    name = profile_data.get("personaname", "Неизвестно")
-    url = profile_data.get("profileurl") or (
-        f"https://www.opendota.com/players/{ACCOUNT_ID}"
-    )
-
-    return (
-        "👤 ИГРОВОЙ ПРОФИЛЬ\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🧑 Имя: {name}\n"
-        f"🆔 Steam ID: {ACCOUNT_ID}\n"
-        f"🎯 MMR: {MANUAL_MMR if MANUAL_MMR else 'Не указан'}\n"
-        f"🏅 Медаль: {get_rank_text(player.get('rank_tier'))}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🔗 Steam: {url}"
-    )
-
-
-# =========================
-# СТАТИСТИКА
-# =========================
-def get_stats_text():
-    player = get_player()
-    wl = api_get(f"/players/{ACCOUNT_ID}/wl")
-    matches_data = api_get(f"/players/{ACCOUNT_ID}/recentMatches")
-
-    if not player or not isinstance(wl, dict):
-        return (
-            "📊 СТАТИСТИКА\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось загрузить статистику. Попробуй позже."
-        )
-
-    wins = int(wl.get("win", 0) or 0)
-    losses = int(wl.get("lose", 0) or 0)
-    total = wins + losses
-    winrate = wins / total * 100 if total else 0
-
-    text = (
-        "📊 ТВОЯ СТАТИСТИКА\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        f"🎯 MMR: {MANUAL_MMR if MANUAL_MMR else 'Не указан'}\n"
-        f"🏅 Медаль: {get_rank_text(player.get('rank_tier'))}\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        "📈 ОБЩИЕ РЕЗУЛЬТАТЫ\n"
-        f"🟢 Победы: {wins}\n"
-        f"🔴 Поражения: {losses}\n"
-        f"🎮 Всего матчей: {total}\n"
-        f"📊 Винрейт: {winrate:.1f}%\n"
-    )
-
-    if isinstance(matches_data, list) and matches_data:
-        hero_names = get_hero_names()
-        text += "━━━━━━━━━━━━━━━━━━\n⚔️ ПОСЛЕДНИЕ МАТЧИ\n"
-
-        for match in matches_data[:5]:
-            hero = hero_names.get(
-                match.get("hero_id"),
-                "Неизвестный герой",
-            )
-            won = get_match_result(match)
-            result = (
-                "🟢" if won is True
-                else "🔴" if won is False
-                else "⚪"
-            )
-
-            text += (
-                f"{result} {hero} — "
-                f"{match.get('kills', 0)}/"
-                f"{match.get('deaths', 0)}/"
-                f"{match.get('assists', 0)}\n"
-            )
-
-    return text
-
-
-# =========================
-# ПОСЛЕДНИЙ МАТЧ
-# =========================
-def get_last_text():
-    matches_data = api_get(
-        f"/players/{ACCOUNT_ID}/recentMatches"
-    )
-
-    if not isinstance(matches_data, list) or not matches_data:
-        return (
-            "⚔️ ПОСЛЕДНИЙ МАТЧ\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось получить последний матч."
-        )
-
-    return (
-        "⚔️ ПОСЛЕДНИЙ МАТЧ\n"
-        "━━━━━━━━━━━━━━━━━━\n"
-        + get_match_text(matches_data[0], get_hero_names())
-    )
-
-
-# =========================
-# ПОСЛЕДНИЕ МАТЧИ
-# =========================
-def get_matches_text():
-    matches_data = api_get(
-        f"/players/{ACCOUNT_ID}/recentMatches"
-    )
-
-    if not isinstance(matches_data, list) or not matches_data:
-        return (
-            "🎮 ИСТОРИЯ МАТЧЕЙ\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось получить матчи."
-        )
-
-    hero_names = get_hero_names()
-    text = "🎮 ПОСЛЕДНИЕ 10 МАТЧЕЙ\n━━━━━━━━━━━━━━━━━━\n\n"
-
-    for index, match in enumerate(matches_data[:10], 1):
-        won = get_match_result(match)
-        result = (
-            "🟢" if won is True
-            else "🔴" if won is False
-            else "⚪"
-        )
-        hero = hero_names.get(
-            match.get("hero_id"),
-            "Неизвестный герой",
-        )
-        duration = int(match.get("duration") or 0)
-        minutes, seconds = divmod(duration, 60)
-
-        text += (
-            f"{index}. {result} {hero}\n"
-            f"   ⚔️ K/D/A: {match.get('kills', 0)}/"
-            f"{match.get('deaths', 0)}/"
-            f"{match.get('assists', 0)}\n"
-            f"   ⏱ {minutes}:{seconds:02d}\n\n"
-        )
-
-    return text
-
-
-# =========================
-# ГЕРОИ
-# =========================
-def get_heroes_text():
-    heroes = api_get(f"/players/{ACCOUNT_ID}/heroes")
-
-    if not isinstance(heroes, list) or not heroes:
-        return (
-            "🏅 ТВОИ ГЕРОИ\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "Не удалось получить статистику героев."
-        )
-
-    hero_names = get_hero_names()
-    heroes.sort(
-        key=lambda item: int(item.get("games", 0) or 0),
-        reverse=True,
-    )
-
-    text = "🏅 САМЫЕ ИСПОЛЬЗУЕМЫЕ ГЕРОИ\n━━━━━━━━━━━━━━━━━━\n\n"
-
-    for index, hero in enumerate(heroes[:10], 1):
-        hero_name = hero_names.get(
-            hero.get("hero_id"),
-            "Неизвестный герой",
-        )
-        games = int(hero.get("games", 0) or 0)
-        wins = int(hero.get("win", 0) or 0)
-        winrate = wins / games * 100 if games else 0
-
-        text += (
-            f"{index}. {hero_name}\n"
-            f"   🎮 Игр: {games}\n"
-            f"   🟢 Побед: {wins}\n"
-            f"   📊 Винрейт: {winrate:.1f}%\n\n"
-        )
-
-    return text
-
-
-# =========================
-# TELEGRAM HANDLERS
-# =========================
-async def send_section(update: Update, text: str):
-    if update.callback_query:
-        await update.callback_query.edit_message_text(
-            text=text,
-            reply_markup=back_keyboard(),
-            disable_web_page_preview=True,
-        )
-    elif update.message:
-        await update.message.reply_text(
-            text,
-            reply_markup=back_keyboard(),
-            disable_web_page_preview=True,
-        )
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.message:
-        await update.message.reply_text(
-            "⚔️ DOTA 2 TRACKER\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "ТВОЙ ЛИЧНЫЙ ИГРОВОЙ ПРОФИЛЬ\n"
-            "━━━━━━━━━━━━━━━━━━\n\n"
-            "Добро пожаловать!\n\n"
-            "Здесь собрана твоя игровая статистика:\n"
-            "👑 Карточка игрока\n"
-            "🎯 Рейтинг и медаль\n"
-            "📊 Победы и поражения\n"
-            "⚔️ История матчей\n"
-            "🏅 Любимые герои\n\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "ВЫБИРАЙ НУЖНЫЙ РАЗДЕЛ ↓",
-            reply_markup=main_keyboard(),
-            disable_web_page_preview=True,
-        )
-
-
-async def run_section(update: Update, section_func):
-    result = await asyncio.to_thread(section_func)
-    await send_section(update, result)
-
-
-async def card(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_card_text)
-
-
-async def mmr(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_mmr_text)
-
-
-async def profile(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_profile_text)
-
-
-async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_stats_text)
-
-
-async def last(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_last_text)
-
-
-async def matches(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_matches_text)
-
-
-async def heroes_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await run_section(update, get_heroes_text)
-
-
-async def setmmr(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global MANUAL_MMR
-
-    if update.message:
+    for font_path in candidates:
         try:
-            await update.message.delete()
-        except Exception:
+            return ImageFont.truetype(font_path, size)
+        except OSError:
             pass
+    return ImageFont.load_default()
 
-    if not context.args:
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text="Используй: /setmmr 1609",
+
+def create_profile_card(user: dict) -> BytesIO:
+    """Create a PNG profile card for an osu!standard player."""
+    width, height = 1200, 680
+    image = Image.new("RGB", (width, height), (13, 16, 29))
+    glow = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    gd = ImageDraw.Draw(glow)
+    gd.ellipse((650, -260, 1370, 460), fill=(235, 65, 145, 75))
+    gd.ellipse((-260, 380, 520, 1160), fill=(80, 90, 230, 65))
+    glow = glow.filter(ImageFilter.GaussianBlur(95))
+    image = Image.alpha_composite(image.convert("RGBA"), glow)
+    draw = ImageDraw.Draw(image)
+
+    draw.rounded_rectangle(
+        (38, 38, 1162, 642), radius=42,
+        fill=(23, 27, 45, 245), outline=(74, 78, 112, 255), width=2
+    )
+    draw.rounded_rectangle((70, 70, 1130, 82), radius=6, fill=(239, 74, 150, 255))
+
+    stats = mode_stats(user)
+    username = str(user.get("username") or "Unknown")
+    country = (user.get("country") or {}).get("code", "")
+    avatar = Image.new("RGB", (220, 220), (55, 60, 85))
+    avatar_url = user.get("avatar_url")
+    if avatar_url:
+        try:
+            response = _http.get(avatar_url, timeout=HTTP_TIMEOUT)
+            response.raise_for_status()
+            avatar = Image.open(BytesIO(response.content)).convert("RGB")
+            avatar = avatar.resize((220, 220), Image.Resampling.LANCZOS)
+        except Exception:
+            log.warning("Could not load osu! avatar for %s", username)
+
+    mask = Image.new("L", (220, 220), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 219, 219), fill=255)
+    image.paste(avatar, (82, 132), mask)
+    draw = ImageDraw.Draw(image)
+    draw.ellipse((78, 128, 306, 356), outline=(239, 74, 150, 255), width=5)
+
+    title_font = load_font(48, True)
+    subtitle_font = load_font(25)
+    label_font = load_font(21)
+    value_font = load_font(37, True)
+    small_font = load_font(19)
+
+    draw.text((350, 142), username[:24], font=title_font, fill=(255, 255, 255))
+    draw.text((354, 205), f"OSU!STANDARD  •  {country or 'PLAYER'}",
+              font=subtitle_font, fill=(190, 195, 220))
+    draw.text((354, 258), "PLAYER PROFILE", font=small_font, fill=(239, 110, 170))
+
+    items = [
+        ("PERFORMANCE", f"{number(stats.get('pp'), 2)} PP"),
+        ("GLOBAL RANK", f"#{number(stats.get('global_rank'))}"),
+        ("ACCURACY", accuracy(stats.get("hit_accuracy"))),
+        ("PLAY COUNT", number(stats.get("play_count"))),
+    ]
+    positions = [(82, 408), (622, 408), (82, 520), (622, 520)]
+    for (label, value), (x, y) in zip(items, positions):
+        draw.rounded_rectangle(
+            (x, y, x + 496, y + 88), radius=18,
+            fill=(34, 39, 62, 255), outline=(61, 67, 96, 255), width=2
         )
-        return
+        draw.text((x + 22, y + 12), label, font=label_font, fill=(157, 165, 195))
+        draw.text((x + 22, y + 39), value, font=value_font, fill=(255, 255, 255))
 
-    try:
-        new_mmr = int(context.args[0])
-        if not 0 <= new_mmr <= 20000:
-            raise ValueError
-    except ValueError:
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text="MMR должен быть числом от 0 до 20000.",
-        )
-        return
+    draw.text((84, 610), "OSU STATS  •  osu!standard", font=small_font,
+              fill=(125, 133, 165))
+    draw.text((925, 610), f"ID: {user.get('id', '—')}", font=small_font,
+              fill=(125, 133, 165))
 
-    MANUAL_MMR = new_mmr
+    output = BytesIO()
+    image.convert("RGB").save(output, format="PNG", optimize=True)
+    output.seek(0)
+    output.name = "osu_stats_profile.png"
+    return output
 
-    await context.bot.send_message(
-        chat_id=update.effective_chat.id,
-        text=f"✅ MMR обновлён: {MANUAL_MMR}",
+
+def profile_text(user: dict) -> str:
+    stats = mode_stats(user)
+    country = (user.get("country") or {}).get("code", "")
+    country_line = f" 🌍 <b>{esc(country)}</b>" if country else ""
+    avatar = user.get("avatar_url") or ""
+    pp = number(stats.get("pp"), 2)
+    global_rank = number(stats.get("global_rank"))
+    country_rank = number(stats.get("country_rank"))
+    return (
+        f"🎵 <b>{esc(user.get('username'))}</b>{country_line}\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏆 PP: <b>{pp}</b>\n"
+        f"🌐 Мировой ранг: <b>#{global_rank}</b>\n"
+        f"🏳️ Ранг страны: <b>#{country_rank}</b>\n"
+        f"🎯 Точность: <b>{accuracy(stats.get('hit_accuracy'))}</b>\n"
+        f"🎮 Игр сыграно: <b>{number(stats.get('play_count'))}</b>\n"
+        f"⭐ Максимальный комбо: <b>{number(stats.get('maximum_combo'))}</b>\n"
+        f"📅 Зарегистрирован: <b>{esc((user.get('join_date') or '—')[:10])}</b>\n"
+        f"\n<a href=\"https://osu.ppy.sh/users/{int(user['id'])}\">Открыть профиль osu!</a>"
     )
 
 
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+def stats_text(user: dict) -> str:
+    s = mode_stats(user)
+    grades = s.get("grade_counts") or {}
+    return (
+        f"📊 <b>Статистика — {esc(user.get('username'))}</b>\n"
+        f"━━━━━━━━━━━━━━━━━━\n"
+        f"🏆 Performance: <b>{number(s.get('pp'), 2)} PP</b>\n"
+        f"🎯 Точность: <b>{accuracy(s.get('hit_accuracy'))}</b>\n"
+        f"🎮 Сыграно карт: <b>{number(s.get('play_count'))}</b>\n"
+        f"⏱️ Время игры: <b>{number((s.get('play_time') or 0) / 3600, 1)} ч</b>\n"
+        f"🔥 Максимальное комбо: <b>{number(s.get('maximum_combo'))}</b>\n"
+        f"🥇 SS: <b>{number(grades.get('SSH', 0) + grades.get('XH', 0))}</b>\n"
+        f"🥈 S: <b>{number(grades.get('SH', 0) + grades.get('S', 0))}</b>\n"
+        f"🅰️ A: <b>{number(grades.get('A'))}</b>"
+    )
+
+
+def score_text(score: dict, index: int) -> str:
+    beatmap = score.get("beatmap") or {}
+    beatmapset = score.get("beatmapset") or {}
+    title = beatmapset.get("title") or beatmap.get("url") or "Неизвестная карта"
+    artist = beatmapset.get("artist") or "Неизвестный артист"
+    version = beatmap.get("version") or "?"
+    mods = score.get("mods") or []
+    mods_text = "".join(str(m.get("acronym", "")) for m in mods) if mods else "NM"
+    rank = score.get("rank") or "?"
+    pp = score.get("pp")
+    pp_text = f"{number(pp, 2)} PP" if pp is not None else "PP —"
+    return (
+        f"{index}. {rank_emoji(rank)} <b>{esc(title)}</b>\n"
+        f"   {esc(artist)} [{esc(version)}]\n"
+        f"   {esc(rank)} · {accuracy((score.get('accuracy') or 0) * 100)} · "
+        f"{esc(mods_text)} · {pp_text}\n"
+        f"   <a href=\"https://osu.ppy.sh/scores/{int(score.get('id', 0))}\">Открыть результат</a>"
+    )
+
+
+def scores_text(scores: list, heading: str) -> str:
+    if not scores:
+        return f"{heading}\n\nПока нет результатов."
+    return heading + "\n━━━━━━━━━━━━━━━━━━\n\n" + "\n\n".join(
+        score_text(score, i) for i, score in enumerate(scores, 1)
+    )
+
+
+def main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("👤 Профиль", callback_data="profile"),
+            InlineKeyboardButton("📊 Статистика", callback_data="stats"),
+        ],
+        [
+            InlineKeyboardButton("🏆 Лучшие игры", callback_data="best"),
+            InlineKeyboardButton("🕒 Последние игры", callback_data="recent"),
+        ],
+        [
+            InlineKeyboardButton("📈 Активность за неделю", callback_data="week"),
+            InlineKeyboardButton("⚔️ Сравнить игроков", callback_data="compare"),
+        ],
+        [
+            InlineKeyboardButton("🔗 Привязать аккаунт", callback_data="link_help"),
+            InlineKeyboardButton("⚙️ Настройки", callback_data="settings"),
+        ],
+    ])
+
+
+def back_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ В меню", callback_data="home")]])
+
+
+def linked_or_hint(telegram_id: int) -> Optional[dict]:
+    return get_linked_user(telegram_id)
+
+
+async def get_current_user(telegram_id: int) -> Optional[dict]:
+    linked = linked_or_hint(telegram_id)
+    if not linked:
+        return None
+    return await asyncio.to_thread(get_user_by_id, int(linked["osu_user_id"]))
+
+
+# ---------------------------- COMMANDS -----------------------
+
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    linked = get_linked_user(update.effective_user.id)
+    status = (
+        f"✅ Аккаунт: <b>{esc(linked['osu_username'])}</b>"
+        if linked else "🔗 Аккаунт ещё не привязан. Напиши /link username"
+    )
+    await update.message.reply_text(
+        "🎵 <b>Добро пожаловать в Osu Stats!</b>\n"
+        "Статистика osu!standard — прямо в Telegram.\n\n"
+        f"{status}\n\nВыбирай раздел:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_keyboard(),
+        disable_web_page_preview=True,
+    )
+
+
+async def link_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text(
+            "Использование: <code>/link username</code>\n"
+            "Например: <code>/link peppy</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+
+    username = " ".join(context.args).strip()
+    try:
+        user = await asyncio.to_thread(find_osu_user, username)
+    except Exception as exc:
+        log.exception("osu user lookup failed")
+        await update.message.reply_text(f"Не удалось обратиться к osu! API: {esc(exc)}")
+        return
+
+    if not user:
+        await update.message.reply_text("Не нашёл такой аккаунт osu!. Проверь ник.")
+        return
+
+    save_link(update.effective_user.id, user)
+    await update.message.reply_text(
+        f"✅ Аккаунт <b>{esc(user['username'])}</b> успешно привязан!\n"
+        "Открой меню командой /start.",
+        parse_mode=ParseMode.HTML,
+    )
+
+
+async def unlink_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    remove_link(update.effective_user.id)
+    await update.message.reply_text("Аккаунт отвязан.")
+
+
+async def compare_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text(
+            "Использование: <code>/compare username</code>",
+            parse_mode=ParseMode.HTML,
+        )
+        return
+    await send_comparison(update, context, " ".join(context.args))
+
+
+async def send_comparison(update: Update, context: ContextTypes.DEFAULT_TYPE, other_name: str) -> None:
+    linked = get_linked_user(update.effective_user.id)
+    if not linked:
+        await update.effective_message.reply_text("Сначала привяжи свой аккаунт: /link username")
+        return
+    try:
+        mine, other = await asyncio.gather(
+            asyncio.to_thread(get_user_by_id, int(linked["osu_user_id"])),
+            asyncio.to_thread(find_osu_user, other_name),
+        )
+        if not other:
+            await update.effective_message.reply_text("Не нашёл второго игрока. Проверь ник.")
+            return
+        a, b = mode_stats(mine or {}), mode_stats(other)
+        text = (
+            "⚔️ <b>Сравнение игроков</b>\n━━━━━━━━━━━━━━━━━━\n"
+            f"👤 <b>{esc((mine or {}).get('username'))}</b>  VS  "
+            f"<b>{esc(other.get('username'))}</b>\n\n"
+            f"🏆 PP: <b>{number(a.get('pp'), 2)}</b> — <b>{number(b.get('pp'), 2)}</b>\n"
+            f"🌐 Ранг: <b>#{number(a.get('global_rank'))}</b> — "
+            f"<b>#{number(b.get('global_rank'))}</b>\n"
+            f"🎯 Точность: <b>{accuracy(a.get('hit_accuracy'))}</b> — "
+            f"<b>{accuracy(b.get('hit_accuracy'))}</b>\n"
+            f"🎮 Игры: <b>{number(a.get('play_count'))}</b> — "
+            f"<b>{number(b.get('play_count'))}</b>"
+        )
+        await update.effective_message.reply_text(
+            text, parse_mode=ParseMode.HTML, reply_markup=back_keyboard()
+        )
+    except Exception as exc:
+        log.exception("comparison failed")
+        await update.effective_message.reply_text(f"Ошибка сравнения: {esc(exc)}")
+
+
+# --------------------------- CALLBACKS -----------------------
+
+async def show_home(query) -> None:
+    linked = get_linked_user(query.from_user.id)
+    status = f"Аккаунт: <b>{esc(linked['osu_username'])}</b>" if linked else "Аккаунт не привязан — /link username"
+    await query.edit_message_text(
+        f"🎵 <b>Osu Stats</b>\n{status}\n\nВыбирай раздел:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=main_keyboard(),
+    )
+
+
+async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    action = query.data
 
-    if query.data == "menu":
+    if action == "home":
+        await show_home(query)
+        return
+    if action == "link_help":
         await query.edit_message_text(
-            "⚔️ DOTA 2 TRACKER\n"
-            "━━━━━━━━━━━━━━━━━━\n"
-            "ВЫБИРАЙ НУЖНЫЙ РАЗДЕЛ ↓",
-            reply_markup=main_keyboard(),
+            "🔗 Чтобы привязать аккаунт, отправь команду:\n"
+            "<code>/link твой_ник</code>\n\n"
+            "Например: <code>/link peppy</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_keyboard(),
+        )
+        return
+    if action == "settings":
+        linked = get_linked_user(query.from_user.id)
+        name = esc(linked["osu_username"]) if linked else "не привязан"
+        await query.edit_message_text(
+            f"⚙️ <b>Настройки</b>\nАккаунт: {name}\n\n"
+            "Команды:\n/link username — привязать\n/unlink — отвязать\n"
+            "/compare username — сравнить игроков",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_keyboard(),
+        )
+        return
+    if action == "compare":
+        await query.edit_message_text(
+            "⚔️ Для сравнения отправь команду:\n<code>/compare username</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_keyboard(),
         )
         return
 
-    actions = {
-        "card": get_card_text,
-        "mmr": get_mmr_text,
-        "profile": get_profile_text,
-        "stats": get_stats_text,
-        "last": get_last_text,
-        "matches": get_matches_text,
-        "heroes": get_heroes_text,
-    }
-
-    action = actions.get(query.data)
-
-    if action is None:
+    linked = get_linked_user(query.from_user.id)
+    if not linked:
+        await query.edit_message_text(
+            "Сначала привяжи аккаунт командой:\n<code>/link username</code>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=back_keyboard(),
+        )
         return
 
     try:
-        result = await asyncio.to_thread(action)
+        user_id = int(linked["osu_user_id"])
 
+        if action in ("profile", "stats"):
+            user = await asyncio.to_thread(get_user_by_id, user_id)
+            if not user:
+                await query.edit_message_text("Не удалось загрузить профиль.", reply_markup=back_keyboard())
+                return
+            if action == "profile":
+                card = await asyncio.to_thread(create_profile_card, user)
+                caption = (
+                    f"👤 <b>{esc(user.get('username'))}</b>\n"
+                    f"🏆 {number(mode_stats(user).get('pp'), 2)} PP · "
+                    f"🎯 {accuracy(mode_stats(user).get('hit_accuracy'))}\n"
+                    f"🌐 Ранг #{number(mode_stats(user).get('global_rank'))}"
+                )
+                try:
+                    await query.message.delete()
+                except Exception:
+                    pass
+                await query.message.chat.send_photo(
+                    photo=card,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=back_keyboard(),
+                )
+            else:
+                await query.edit_message_text(
+                    stats_text(user), parse_mode=ParseMode.HTML,
+                    reply_markup=back_keyboard(),
+                )
+
+        elif action == "best":
+            scores = await asyncio.to_thread(get_best_scores, user_id, 5)
+            await query.edit_message_text(
+                scores_text(scores, "🏆 <b>Топ-5 лучших результатов</b>"),
+                parse_mode=ParseMode.HTML, reply_markup=back_keyboard(),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "recent":
+            scores = await asyncio.to_thread(get_recent_scores, user_id, 10)
+            await query.edit_message_text(
+                scores_text(scores, "🕒 <b>Последние результаты</b>"),
+                parse_mode=ParseMode.HTML, reply_markup=back_keyboard(),
+                disable_web_page_preview=True,
+            )
+
+        elif action == "week":
+            since = datetime.now(timezone.utc) - timedelta(days=7)
+            scores = await asyncio.to_thread(get_recent_scores, user_id, 50)
+            recent_week = []
+            for score in scores:
+                created = score.get("created_at")
+                if not created:
+                    continue
+                try:
+                    played = datetime.fromisoformat(created.replace("Z", "+00:00"))
+                    if played >= since:
+                        recent_week.append(score)
+                except ValueError:
+                    continue
+            total = len(recent_week)
+            avg_acc = (
+                sum(float(s.get("accuracy") or 0) for s in recent_week) / total * 100
+                if total else 0
+            )
+            pp_gain = sum(float(s.get("pp") or 0) for s in recent_week)
+            await query.edit_message_text(
+                "📈 <b>Активность за последние 7 дней</b>\n"
+                "━━━━━━━━━━━━━━━━━━\n"
+                f"🎮 Найдено результатов: <b>{total}</b>\n"
+                f"🎯 Средняя точность: <b>{accuracy(avg_acc)}</b>\n"
+                f"✨ Сумма PP результатов: <b>{number(pp_gain, 2)}</b>\n\n"
+                "<i>Показываются последние доступные API результаты (до 50), "
+                "это не полный архив всех игр.</i>",
+                parse_mode=ParseMode.HTML,
+                reply_markup=back_keyboard(),
+            )
+
+    except Exception as exc:
+        log.exception("callback failed: %s", action)
         await query.edit_message_text(
-            text=result,
+            f"Не удалось загрузить данные: {esc(exc)}",
+            parse_mode=ParseMode.HTML,
             reply_markup=back_keyboard(),
-            disable_web_page_preview=True,
-        )
-
-    except Exception:
-        logger.exception("Button handler failed")
-        await query.message.reply_text(
-            "Не удалось загрузить данные. Попробуй ещё раз.",
-            reply_markup=main_keyboard(),
         )
 
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    logger.error(
-        "Unhandled Telegram error",
-        exc_info=(
-            type(context.error),
-            context.error,
-            context.error.__traceback__,
-        ) if context.error else None,
+async def unknown_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(
+        "Я пока не понял сообщение 😅\n"
+        "Используй /start, /link username или /compare username."
     )
 
 
-# =========================
-# ЗАПУСК
-# =========================
-def main():
-    if not TOKEN:
-        raise RuntimeError(
-            "Не задан TELEGRAM_BOT_TOKEN в переменных Railway."
-        )
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    log.exception("Unhandled bot error", exc_info=context.error)
 
-    if not ACCOUNT_ID.isdigit():
-        raise RuntimeError(
-            "ACCOUNT_ID должен содержать только цифры."
-        )
 
-    application = Application.builder().token(TOKEN).build()
+def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("Не задана переменная TELEGRAM_BOT_TOKEN.")
+    if not OSU_CLIENT_ID or not OSU_CLIENT_SECRET:
+        raise RuntimeError("Не заданы OSU_CLIENT_ID и OSU_CLIENT_SECRET.")
 
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("setmmr", setmmr))
-    application.add_handler(CommandHandler("card", card))
-    application.add_handler(CommandHandler("mmr", mmr))
-    application.add_handler(CommandHandler("profile", profile))
-    application.add_handler(CommandHandler("stats", stats))
-    application.add_handler(CommandHandler("last", last))
-    application.add_handler(CommandHandler("matches", matches))
-    application.add_handler(CommandHandler("heroes", heroes_command))
+    init_db()
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("link", link_command))
+    app.add_handler(CommandHandler("unlink", unlink_command))
+    app.add_handler(CommandHandler("compare", compare_command))
+    app.add_handler(CallbackQueryHandler(callbacks))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, unknown_text))
+    app.add_error_handler(on_error)
 
-    application.add_handler(CallbackQueryHandler(button_handler))
-    application.add_error_handler(error_handler)
-
-    logger.info("Dota 2 Tracker bot is starting")
-    application.run_polling()
+    log.info("Osu Stats is starting...")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":
